@@ -44,9 +44,9 @@ code --install-extension /tmp/ai-statusbar.vsix
 
 ## Publish
 
-The extension ID is `trungnt13.ai-statusbar`.
+The extension ID is `tngo.ai-statusbar` under the existing `tngo` publisher.
 
-1. Create publisher `trungnt13` in [Marketplace publisher management](https://marketplace.visualstudio.com/manage).
+1. Open [Marketplace publisher management](https://marketplace.visualstudio.com/manage).
 2. Follow the [VS Code publishing guide](https://code.visualstudio.com/api/working-with-extensions/publishing-extension).
 3. Prefer Microsoft Entra ID for automated publishing.
 

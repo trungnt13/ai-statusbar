@@ -3,7 +3,7 @@
   "displayName": "AI Statusbar",
   "description": "Low-overhead status bar metrics for generated code review and active AI agents.",
   "version": "0.1.0",
-  "publisher": "trungnt13",
+  "publisher": "tngo",
   "license": "MIT",
   "repository": {
     "type": "git",
