@@ -1,36 +1,40 @@
 # AI Statusbar
 
-AI Statusbar puts low-overhead review signals in the VS Code status bar:
+Fast, compact VS Code status for AI-assisted work:
 
-- selected word count (hidden when there is no selection);
-- aggregate Git added/removed lines and changed-file count across workspace roots;
-- exact line count and an intentionally approximate UTF-8-bytes ÷ 4 token count for `AGENTS.md`, `CLAUDE.md`, and `SKILL.md`;
-- active `codex`, `claude`, `cursor-agent`, and `pi` session trees scoped to the workspace.
+```text
+24w87L~420t  G+156−42 9f  🤖 3
+```
 
-The extension activates after startup and uses debounced editor/Git events. Git refreshes are coalesced per repository, run at most two repositories at a time, and pause while the VS Code window is unfocused. Agent discovery runs periodically after the configured delay following each completed focused scan. Git fallback repositories without API state listeners are also polled at `aiStatusbar.gitUpdateIntervalMs`; API-backed repositories with state listeners remain event-driven. Neither operation overlaps scans, and both stop when unfocused.
+- `24w`: words in the selection
+- `87L~420t`: lines and estimated tokens in `AGENTS.md`, `CLAUDE.md`, or `SKILL.md`
+- `G+156−42 9f`: Git lines added, removed, and files changed
+- `🤖 3`: active Codex, Claude Code, Cursor Agent, or Pi sessions in the workspace
 
-## Configuration
+## Performance
 
-| Setting | Default | Range | Meaning |
-| --- | ---: | ---: | --- |
-| `aiStatusbar.gitUpdateIntervalMs` | `1000` | `250`–`60000` | Minimum milliseconds between starts of dirty Git refreshes. A lower value is more responsive; a higher value reduces Git work in large repositories. |
-| `aiStatusbar.agentUpdateIntervalMs` | `5000` | `1000`–`60000` | Delay in milliseconds between completed focused agent scans. |
+Editor and Git updates are event-driven and debounced. Git results are cached per repository, only changed repositories are scanned, and at most two scans run at once. Agent scans never overlap. Active commands stop when VS Code loses focus.
 
-Configuration changes are applied without reloading the extension. Git invalidations are coalesced while a refresh is running, and only the repositories whose state changed are rescanned. A window blur cancels active Git/process commands; focus queues a fresh refresh.
+## Settings
 
-## Trust and workspace limitations
+| Setting | Default | Range |
+| --- | ---: | ---: |
+| `aiStatusbar.gitUpdateIntervalMs` | `1000` | `250`–`60000` |
+| `aiStatusbar.agentUpdateIntervalMs` | `5000` | `1000`–`60000` |
 
-Git and process commands run only in a trusted workspace. In an untrusted workspace their status items explain that they are disabled. Virtual and untitled workspaces with non-file roots are skipped. Remote workspaces work when the remote extension host exposes file roots and the required Git/process utilities; platform detection limits still apply. Multi-root workspaces are aggregated; a nested repository may therefore contribute its own stats.
+Higher values reduce background work in large repositories. Changes apply without reloading VS Code.
 
-Git uses the built-in `vscode.git` API when available and falls back to top-level local workspace folders. Nested-repository discovery is therefore optimized when the built-in API is available; fallback mode intentionally scans top-level folders to avoid counting the same parent repository twice. API-backed repositories use one fixed, asynchronous `git diff --shortstat HEAD --` command (`--cached` for an unborn repository); changed-file paths come from the API and are deduplicated across staged, unstaged, merge, and untracked states. Fallback repositories use fixed `git diff --numstat` and `git status --porcelain` commands. Untracked files count in the file total but not line totals, and binary files report zero lines. A failed refresh keeps the previous numbers and shows a bounded error in the Git tooltip.
+## Limits
 
-Large repositories benefit from the per-repository cache and two-worker limit. The extension does not run Git commands for virtual/non-file roots or untrusted workspaces. The Git command output is bounded to protect the extension host; unusually large fallback status output may therefore be reported as an error rather than allocating unbounded memory.
+Git and process commands run only in trusted, local-file workspaces. Multi-root workspaces are combined.
 
-Agent discovery uses `ps` plus `/proc/PID/cwd` on Linux, one bounded `lsof` call on macOS, and static PowerShell process JSON on Windows. Only known executable/package tokens are matched (prompt text is not); Windows falls back only when a command line explicitly contains an absolute workspace path. A process that cannot be scoped to a workspace is ignored.
+The extension uses VS Code's Git API when available. Its fallback scans only top-level workspace folders. Untracked files count as changed files, but not as added lines. Binary files report zero changed lines. Large command output is limited to protect the extension host.
 
-## Installation and Marketplace preparation
+Agent detection uses `ps` and `/proc` on Linux, `lsof` on macOS, and PowerShell on Windows. Processes that cannot be tied to the workspace are ignored.
 
-The extension is published as [`trungnt13.ai-statusbar`](https://marketplace.visualstudio.com/items?itemName=trungnt13.ai-statusbar) when a Marketplace release is available. Until then, build and install a local VSIX:
+## Install locally
+
+Requires Node.js 22 or newer.
 
 ```sh
 npm ci
@@ -38,27 +42,22 @@ npm run package:vsix -- --out /tmp/ai-statusbar.vsix
 code --install-extension /tmp/ai-statusbar.vsix
 ```
 
-To prepare a Marketplace release:
+## Publish
 
-1. Create the Marketplace publisher with display name **AI Statusbar** and publisher ID `trungnt13` in [Visual Studio Marketplace publisher management](https://marketplace.visualstudio.com/manage). The publisher ID must match `publisher` in `package.json`.
-2. Read the official [VS Code publishing guide](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) and [Azure DevOps authentication guidance](https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/authentication-guidance?view=azure-devops).
-3. Prefer a Microsoft Entra ID workload identity (for example, GitHub Actions OIDC) or a managed identity for durable automation. See [GitHub's Azure OIDC guidance](https://docs.github.com/actions/security-for-github-actions/security-hardening-your-deployments/configuring-openid-connect-in-azure) and [Azure DevOps authentication guidance](https://learn.microsoft.com/azure/devops/integrate/get-started/authentication/authentication-guidance?view=azure-devops).
+The extension ID is `trungnt13.ai-statusbar`.
 
-### Temporary pre-retirement fallback: `VSCE_PAT`
+1. Create publisher `trungnt13` in [Marketplace publisher management](https://marketplace.visualstudio.com/manage).
+2. Follow the [VS Code publishing guide](https://code.visualstudio.com/api/working-with-extensions/publishing-extension).
+3. Prefer Microsoft Entra ID for automated publishing.
 
-Azure DevOps global personal access tokens (PATs) stopped allowing new creation or regeneration on **March 15, 2026** and are scheduled for full retirement on **December 1, 2026**. Treat the `VSCE_PAT` workflow secret as a temporary pre-retirement fallback, not a durable authentication design: it can use only an existing compatible pre-retirement global PAT, if your tenant still permits it. Do not create or regenerate a global PAT. For an existing token, confirm **All accessible organizations** and only **Marketplace → Manage** scope, set the shortest practical expiration (before the retirement date), and rotate or revoke it after use. If no compatible token exists, use the recommended Entra identity flow or install a local VSIX instead. Follow the [Azure DevOps PAT guidance](https://learn.microsoft.com/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate?view=azure-devops); never commit the token or put it in a file.
-
-Add the token to the repository as the `VSCE_PAT` Actions secret, then run the guarded **Publish Marketplace** workflow manually from `main`. Its `marketplace` environment can require owner approval before publishing. The [Azure DevOps global PAT retirement announcement](https://devblogs.microsoft.com/devops/retirement-of-global-personal-access-tokens-in-azure-devops/) explains the transition and why Entra-backed identities are preferred.
-
-Project links: [source repository](https://github.com/trungnt13/ai-statusbar), [issue tracker](https://github.com/trungnt13/ai-statusbar/issues), [support policy](SUPPORT.md), and [security policy](SECURITY.md).
+New global Azure DevOps PAT creation ended March 15, 2026, and existing global PATs retire December 1, 2026. The included manual GitHub workflow can use only an existing compatible `VSCE_PAT` from `main`. Otherwise, use Entra authentication or upload the VSIX manually. Never commit a token.
 
 ## Development
-
-Use Node.js 22 or newer for development, checks, builds, and VSIX packaging.
 
 ```sh
 npm install
 npm run check
 npm run build
-npm run package:vsix -- --out /tmp/ai-statusbar.vsix
 ```
+
+[Source](https://github.com/trungnt13/ai-statusbar) · [Issues](https://github.com/trungnt13/ai-statusbar/issues) · [Support](SUPPORT.md) · [Security](SECURITY.md)
