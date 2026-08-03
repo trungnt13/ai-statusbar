@@ -1,0 +1,78 @@
+{
+  "name": "ai-statusbar",
+  "displayName": "AI Statusbar",
+  "description": "Low-overhead status bar metrics for generated code review and active AI agents.",
+  "version": "0.1.0",
+  "publisher": "trungnt13",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/trungnt13/ai-statusbar.git"
+  },
+  "homepage": "https://github.com/trungnt13/ai-statusbar#readme",
+  "bugs": {
+    "url": "https://github.com/trungnt13/ai-statusbar/issues"
+  },
+  "keywords": [
+    "AI",
+    "status bar",
+    "Git",
+    "metrics",
+    "developer tools",
+    "productivity"
+  ],
+  "pricing": "Free",
+  "galleryBanner": {
+    "color": "#1f2937",
+    "theme": "dark"
+  },
+  "engines": {
+    "node": ">=22",
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "AI Statusbar",
+      "properties": {
+        "aiStatusbar.gitUpdateIntervalMs": {
+          "type": "integer",
+          "default": 1000,
+          "minimum": 250,
+          "maximum": 60000,
+          "description": "Minimum time in milliseconds between dirty Git refresh starts."
+        },
+        "aiStatusbar.agentUpdateIntervalMs": {
+          "type": "integer",
+          "default": 5000,
+          "minimum": 1000,
+          "maximum": 60000,
+          "description": "Delay in milliseconds between completed focused agent scans."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "check": "tsc -p . --noEmit",
+    "clean": "node -e \"require('node:fs').rmSync('out',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p .",
+    "vscode:prepublish": "npm run build",
+    "package:vsix": "vsce package --no-dependencies",
+    "publish:marketplace": "vsce publish --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.9.2",
+    "typescript": "^5.3.0"
+  }
+}

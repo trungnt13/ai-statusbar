@@ -1,0 +1,11 @@
+.vscode/**
+src/**
+tsconfig.json
+*.tsbuildinfo
+node_modules/**
+.gitignore
+out/**/*.map
+.github/**
+CONTRIBUTING.md
+SECURITY.md
+SUPPORT.md
