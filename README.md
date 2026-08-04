@@ -3,12 +3,12 @@
 Fast, compact VS Code status for AI-assisted work:
 
 ```text
-24w87L~420t  G+156−42 9f  🤖 3
+24w87L~420t  +156−42 9f  🤖 3
 ```
 
-- `24w`: words in the selection
-- `87L~420t`: lines and estimated tokens in `AGENTS.md`, `CLAUDE.md`, or `SKILL.md`
-- `G+156−42 9f`: Git lines added, removed, and files changed
+- `24w`: words in the active non-empty selection(s)
+- `87L~420t`: lines and estimated tokens in the active file, or the selected text when a selection exists
+- `+156−42 9f`: Git lines added, removed, and files changed
 - `🤖 3`: active Codex, Claude Code, Cursor Agent, or Pi sessions in the workspace
 
 ## Performance

@@ -34,6 +34,10 @@ const PACKAGES: Record<Tool, readonly string[]> = {
 const PACKAGE_TOOL = new Map<string, Tool>(
   Object.entries(PACKAGES).flatMap(([tool, names]) => names.map((name) => [name, tool as Tool]))
 );
+const WINDOWS_EXECUTABLE_FILTER = [...Object.keys(DIRECT_NAMES), ...WRAPPERS]
+  .flatMap((name) => [`Name = '${name}'`, `Name = '${name}.exe'`])
+  .concat("Name LIKE 'codex-%'")
+  .join(' OR ');
 
 function emptyCounts(): Record<Tool, number> {
   return { codex: 0, claude: 0, 'cursor-agent': 0, pi: 0 };
@@ -130,16 +134,24 @@ function explicitWorkspacePath(tokens: readonly string[], roots: readonly string
   return undefined;
 }
 
-function parsePosix(data: Buffer): ProcessRecord[] {
+function parsePosix(output: Buffer, signal: AbortSignal): ProcessRecord[] {
   const records: ProcessRecord[] = [];
-  for (const line of data.toString('utf8').split('\n')) {
+  const text = output.toString('utf8');
+  let lineStart = 0;
+  while (lineStart < text.length) {
+    signal.throwIfAborted();
+    const newline = text.indexOf('\n', lineStart);
+    const lineEnd = newline === -1 ? text.length : newline;
+    const line = text.slice(lineStart, lineEnd);
+    lineStart = lineEnd + 1;
     if (line.length > 16 * 1024) continue;
-    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/u.exec(line);
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/u.exec(line);
     if (!match || match[3].includes('Z')) continue;
     const pid = Number(match[1]);
     const ppid = Number(match[2]);
     if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid)) continue;
-    records.push({ pid, ppid, stat: match[3], command: match[4] });
+    const tool = detectTool(match[5], match[4]);
+    if (tool) records.push({ pid, ppid, stat: match[3], command: match[5], tool });
   }
   return records;
 }
@@ -164,7 +176,14 @@ async function readMacCwds(records: ProcessRecord[], signal: AbortSignal): Promi
   const result = await runCommand('lsof', ['-a', '-p', ids, '-d', 'cwd', '-Fn'], { signal });
   const byPid = new Map(records.map((record) => [record.pid, record]));
   let current: ProcessRecord | undefined;
-  for (const line of result.stdout.toString('utf8').split('\n')) {
+  const text = result.stdout.toString('utf8');
+  let lineStart = 0;
+  while (lineStart < text.length) {
+    signal.throwIfAborted();
+    const newline = text.indexOf('\n', lineStart);
+    const lineEnd = newline === -1 ? text.length : newline;
+    const line = text.slice(lineStart, lineEnd);
+    lineStart = lineEnd + 1;
     if (line.startsWith('p')) current = byPid.get(Number(line.slice(1)));
     else if (line.startsWith('n') && current) current.cwd = line.slice(1);
   }
@@ -178,12 +197,16 @@ function commandErrorText(error: unknown): string {
   return String(error);
 }
 
-function countTrees(records: ProcessRecord[], roots: readonly string[]): ScanResult {
+function countTrees(records: ProcessRecord[], roots: readonly string[], signal: AbortSignal): ScanResult {
   const counts = emptyCounts();
-  const matched = records.filter((record) => record.tool !== undefined);
-  const byPid = new Map(matched.map((record) => [record.pid, record]));
+  const byPid = new Map<number, ProcessRecord>();
+  for (const record of records) {
+    signal.throwIfAborted();
+    byPid.set(record.pid, record);
+  }
   const groups = new Map<number, { tool: Tool; inWorkspace: boolean }>();
-  for (const candidate of matched) {
+  for (const candidate of records) {
+    signal.throwIfAborted();
     let root = candidate;
     let parent = byPid.get(candidate.ppid);
     const visited = new Set<number>();
@@ -197,43 +220,46 @@ function countTrees(records: ProcessRecord[], roots: readonly string[]): ScanRes
     groups.set(root.pid, group);
   }
   for (const group of groups.values()) {
+    signal.throwIfAborted();
     if (group.inWorkspace) counts[group.tool] += 1;
   }
   return { counts, total: TOOLS.reduce((total, tool) => total + counts[tool], 0) };
 }
 
 async function scanPosix(roots: readonly string[], signal: AbortSignal): Promise<ScanResult> {
-  const result = await runCommand('ps', ['-axo', 'pid=,ppid=,stat=,command='], { signal });
-  const records = parsePosix(result.stdout);
-  for (const record of records) record.tool = detectTool(record.command);
-  const candidates = records.filter((record) => record.tool !== undefined);
-  if (process.platform === 'linux') await readLinuxCwds(candidates, signal);
-  else await readMacCwds(candidates, signal);
-  return countTrees(records, roots);
+  const result = await runCommand('ps', ['-axo', 'pid=,ppid=,stat=,ucomm=,command='], { signal });
+  const records = parsePosix(result.stdout, signal);
+  if (process.platform === 'linux') await readLinuxCwds(records, signal);
+  else await readMacCwds(records, signal);
+  return countTrees(records, roots, signal);
 }
 
 type WindowsProcess = { ProcessId?: number; ParentProcessId?: number; Name?: string; CommandLine?: string; ExecutablePath?: string };
 
 async function scanWindows(roots: readonly string[], signal: AbortSignal): Promise<ScanResult> {
-  const command = 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,ExecutablePath | ConvertTo-Json -Compress';
-  const result = await runCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command], { signal });
-  const decoded: unknown = JSON.parse(result.stdout.toString('utf8'));
+  const powershellCommand = `Get-CimInstance Win32_Process -Filter "${WINDOWS_EXECUTABLE_FILTER}" | Select-Object ProcessId,ParentProcessId,Name,CommandLine,ExecutablePath | ConvertTo-Json -Compress`;
+  const result = await runCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', powershellCommand], { signal });
+  const json = result.stdout.toString('utf8').trim();
+  signal.throwIfAborted();
+  if (json.length === 0) return { counts: emptyCounts(), total: 0 };
+  const decoded: unknown = JSON.parse(json);
   const list = Array.isArray(decoded) ? decoded : [decoded];
   const records: ProcessRecord[] = [];
   for (const value of list) {
+    signal.throwIfAborted();
     if (!value || typeof value !== 'object') continue;
-    const process = value as WindowsProcess;
-    const pid = Number(process.ProcessId);
-    const ppid = Number(process.ParentProcessId);
+    const windowsProcess = value as WindowsProcess;
+    const pid = Number(windowsProcess.ProcessId);
+    const ppid = Number(windowsProcess.ParentProcessId);
     if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid)) continue;
-    const commandLine = String(process.CommandLine ?? '');
-    const executable = String(process.Name ?? process.ExecutablePath ?? '');
+    const commandLine = String(windowsProcess.CommandLine ?? '');
+    const executable = String(windowsProcess.Name ?? windowsProcess.ExecutablePath ?? '');
     const tool = detectTool(commandLine, executable);
     if (!tool) continue;
     const explicitRoot = explicitWorkspacePath(tokenize(commandLine), roots);
     records.push({ pid, ppid, command: commandLine, tool, cwd: explicitRoot });
   }
-  return countTrees(records, roots);
+  return countTrees(records, roots, signal);
 }
 
 export class AgentMonitor implements vscode.Disposable {
@@ -245,6 +271,7 @@ export class AgentMonitor implements vscode.Disposable {
   private lastCompletedAt = 0;
   private lastText = '';
   private lastTooltip = '';
+  private itemVisible = false;
 
   public constructor(private readonly item: vscode.StatusBarItem) {
     this.subscriptions.push(
@@ -257,10 +284,10 @@ export class AgentMonitor implements vscode.Disposable {
         }
       }),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
-        void this.refresh();
+        this.cancelScanAndRefresh();
       }),
       vscode.workspace.onDidGrantWorkspaceTrust(() => {
-        void this.refresh();
+        this.cancelScanAndRefresh();
       }),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration('aiStatusbar.agentUpdateIntervalMs')) return;
@@ -274,6 +301,16 @@ export class AgentMonitor implements vscode.Disposable {
   private stopTimer(): void {
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.timer = undefined;
+  }
+
+  private cancelScanAndRefresh(): void {
+    this.stopTimer();
+    if (this.inFlight === undefined) {
+      void this.refresh();
+      return;
+    }
+    this.pendingRefresh = true;
+    this.inFlight.abort();
   }
 
   private startTimer(): void {
@@ -306,7 +343,10 @@ export class AgentMonitor implements vscode.Disposable {
     if (tooltip !== this.lastTooltip) this.item.tooltip = tooltip;
     this.lastText = text;
     this.lastTooltip = tooltip;
-    this.item.show();
+    if (!this.itemVisible) {
+      this.item.show();
+      this.itemVisible = true;
+    }
   }
 
   private setDisabled(): void {
@@ -316,7 +356,10 @@ export class AgentMonitor implements vscode.Disposable {
     if (tooltip !== this.lastTooltip) this.item.tooltip = tooltip;
     this.lastText = text;
     this.lastTooltip = tooltip;
-    this.item.show();
+    if (!this.itemVisible) {
+      this.item.show();
+      this.itemVisible = true;
+    }
   }
 
   public async refresh(): Promise<void> {
@@ -336,7 +379,10 @@ export class AgentMonitor implements vscode.Disposable {
       }
       const roots = workspaceRoots();
       if (roots.length === 0) {
-        this.item.hide();
+        if (this.itemVisible) {
+          this.item.hide();
+          this.itemVisible = false;
+        }
         return;
       }
       let result: ScanResult;
@@ -350,11 +396,11 @@ export class AgentMonitor implements vscode.Disposable {
       this.setStatus(result);
     } finally {
       if (this.inFlight === controller) this.inFlight = undefined;
-      if (!this.disposed && vscode.window.state.focused && vscode.workspace.isTrusted && workspaceRoots().length > 0) {
-        if (this.pendingRefresh || controller.signal.aborted) {
+      if (!this.disposed && vscode.window.state.focused) {
+        if (this.pendingRefresh) {
           this.pendingRefresh = false;
           void this.refresh();
-        } else {
+        } else if (vscode.workspace.isTrusted && workspaceRoots().length > 0) {
           this.lastCompletedAt = Date.now();
           this.startTimer();
         }

@@ -23,6 +23,8 @@ type RepositoryEntry = GitRoot & {
   dirty: boolean;
   cache: GitStats;
   listener?: vscode.Disposable;
+  nextPollAt: number;
+  pollIntervalMs: number;
 };
 
 function rootKey(cwd: string): string {
@@ -30,27 +32,43 @@ function rootKey(cwd: string): string {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-function parseNumstat(data: Buffer): { added: number; removed: number } {
+function parseNumstat(output: Buffer): { added: number; removed: number } {
   let added = 0;
   let removed = 0;
-  for (const record of data.toString('utf8').split('\0')) {
+  const text = output.toString('utf8');
+  let start = 0;
+  while (start < text.length) {
+    const end = text.indexOf('\0', start);
+    const record = text.slice(start, end < 0 ? text.length : end);
     const match = /^(\d+|-)\t(\d+|-)\t/.exec(record);
-    if (!match) continue;
-    if (match[1] !== '-') added += Number(match[1]);
-    if (match[2] !== '-') removed += Number(match[2]);
+    if (match) {
+      if (match[1] !== '-') added += Number(match[1]);
+      if (match[2] !== '-') removed += Number(match[2]);
+    }
+    if (end < 0) break;
+    start = end + 1;
   }
   return { added, removed };
 }
 
-function parseStatusFiles(data: Buffer): number {
-  const records = data.toString('utf8').split('\0');
+function parseStatusFiles(output: Buffer): number {
+  const text = output.toString('utf8');
   let files = 0;
-  for (let index = 0; index < records.length; index += 1) {
-    const record = records[index];
-    if (!/^[ MADRCU?!][ MADRCU?!] /.test(record)) continue;
-    files += 1;
-    const status = record.slice(0, 2);
-    if (status.includes('R') || status.includes('C')) index += 1;
+  let start = 0;
+  while (start < text.length) {
+    const end = text.indexOf('\0', start);
+    const record = text.slice(start, end < 0 ? text.length : end);
+    if (/^[ MADRCU?!][ MADRCU?!] /.test(record)) {
+      files += 1;
+      const status = record.slice(0, 2);
+      if ((status.includes('R') || status.includes('C')) && end >= 0) {
+        const renamedPathEnd = text.indexOf('\0', end + 1);
+        start = renamedPathEnd < 0 ? text.length : renamedPathEnd + 1;
+        continue;
+      }
+    }
+    if (end < 0) break;
+    start = end + 1;
   }
   return files;
 }
@@ -107,6 +125,7 @@ export class GitMonitor implements vscode.Disposable {
   private disposed = false;
   private lastText = '';
   private lastTooltip = '';
+  private itemVisible = false;
 
   public constructor(private readonly item: vscode.StatusBarItem) {
     this.subscriptions.push(
@@ -127,6 +146,12 @@ export class GitMonitor implements vscode.Disposable {
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration('aiStatusbar.gitUpdateIntervalMs')) return;
         this.stopTimer();
+        this.abortBatch();
+        const interval = this.configuredInterval();
+        for (const entry of this.entries.values()) {
+          entry.pollIntervalMs = interval;
+          entry.nextPollAt = Date.now();
+        }
         this.scheduleRefresh();
       })
     );
@@ -195,13 +220,17 @@ export class GitMonitor implements vscode.Disposable {
       const entry = previous ?? {
         ...root,
         dirty: true,
-        cache: { added: 0, removed: 0, files: 0 }
+        cache: { added: 0, removed: 0, files: 0 },
+        nextPollAt: Date.now(),
+        pollIntervalMs: this.configuredInterval()
       };
       const repositoryChanged = !previous || Boolean(entry.repository) !== Boolean(root.repository) || entry.repository?.state !== root.repository?.state;
       entry.cwd = root.cwd;
       entry.repository = root.repository;
-      if (repositoryChanged) entry.dirty = true;
       if (repositoryChanged) {
+        entry.dirty = true;
+        entry.pollIntervalMs = this.configuredInterval();
+        entry.nextPollAt = Date.now();
         entry.listener?.dispose();
         entry.listener = undefined;
         const state = root.repository?.state;
@@ -225,8 +254,16 @@ export class GitMonitor implements vscode.Disposable {
 
   private queueAllRoots(markAll = true): void {
     if (this.disposed) return;
+    this.abortBatch();
     this.syncRoots();
-    if (markAll) for (const entry of this.entries.values()) entry.dirty = true;
+    if (markAll) {
+      const interval = this.configuredInterval();
+      for (const entry of this.entries.values()) {
+        entry.dirty = true;
+        entry.pollIntervalMs = interval;
+        entry.nextPollAt = Date.now();
+      }
+    }
     this.render();
     this.scheduleRefresh();
   }
@@ -238,9 +275,16 @@ export class GitMonitor implements vscode.Disposable {
 
   private scheduleRefresh(): void {
     if (this.disposed || !vscode.workspace.isTrusted || !vscode.window.state.focused || this.inFlight !== undefined) return;
-    if (![...this.entries.values()].some((entry) => entry.dirty)) return;
+    const now = Date.now();
+    let nextDueAt = Number.POSITIVE_INFINITY;
+    for (const entry of this.entries.values()) {
+      if (entry.dirty) nextDueAt = now;
+      else if (!entry.listener) nextDueAt = Math.min(nextDueAt, entry.nextPollAt);
+    }
+    if (!Number.isFinite(nextDueAt)) return;
     this.stopTimer();
-    const delay = Math.max(0, this.configuredInterval() - (Date.now() - this.lastRefreshStart));
+    const batchStartAt = Math.max(nextDueAt, this.lastRefreshStart + this.configuredInterval());
+    const delay = Math.max(0, batchStartAt - now);
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = undefined;
       void this.refreshDirty();
@@ -254,14 +298,20 @@ export class GitMonitor implements vscode.Disposable {
     batch.controller.abort();
   }
 
+  private showItem(): void {
+    if (this.itemVisible) return;
+    this.item.show();
+    this.itemVisible = true;
+  }
+
   private showDisabled(): void {
-    const text = 'G trust';
+    const text = ' trust';
     const tooltip = 'Git metrics are disabled until this workspace is trusted.';
     if (text !== this.lastText) this.item.text = text;
     if (tooltip !== this.lastTooltip) this.item.tooltip = tooltip;
     this.lastText = text;
     this.lastTooltip = tooltip;
-    this.item.show();
+    this.showItem();
   }
 
   private render(): void {
@@ -270,7 +320,8 @@ export class GitMonitor implements vscode.Disposable {
       return;
     }
     if (this.entries.size === 0) {
-      this.item.hide();
+      if (this.itemVisible) this.item.hide();
+      this.itemVisible = false;
       this.lastText = '';
       return;
     }
@@ -284,14 +335,14 @@ export class GitMonitor implements vscode.Disposable {
       files += entry.cache.files;
       if (entry.cache.error) errors.push(`${entry.cwd} — ${entry.cache.error}`);
     }
-    const text = `G+${added}−${removed} ${files}f`;
+    const text = `+${added}−${removed} ${files}f`;
     const detail = errors.join('\n').slice(0, 2000);
     const tooltip = `Git stats from all workspace repositories. Tracked staged and unstaged changes contribute line totals; untracked files count toward files but not line totals.${detail ? `\n\n${detail}` : ''}`;
     if (text !== this.lastText) this.item.text = text;
     if (tooltip !== this.lastTooltip) this.item.tooltip = tooltip;
     this.lastText = text;
     this.lastTooltip = tooltip;
-    this.item.show();
+    this.showItem();
   }
 
   private async refreshEntry(entry: RepositoryEntry, signal: AbortSignal): Promise<GitStats> {
@@ -344,9 +395,11 @@ export class GitMonitor implements vscode.Disposable {
   private async refreshDirty(): Promise<void> {
     if (this.disposed || !vscode.workspace.isTrusted || !vscode.window.state.focused || this.inFlight !== undefined) return;
     this.syncRoots();
-    const entries = [...this.entries.values()].filter((entry) => entry.dirty);
+    const now = Date.now();
+    const entries = [...this.entries.values()].filter((entry) => entry.dirty || (!entry.listener && entry.nextPollAt <= now));
     if (entries.length === 0) {
       this.render();
+      this.scheduleRefresh();
       return;
     }
     const controller = new AbortController();
@@ -360,10 +413,23 @@ export class GitMonitor implements vscode.Disposable {
         if (!entry) return;
         try {
           const stats = await this.refreshEntry(entry, controller.signal);
-          if (!controller.signal.aborted) entry.cache = stats;
+          if (!controller.signal.aborted) {
+            const statsChanged = stats.added !== entry.cache.added || stats.removed !== entry.cache.removed || stats.files !== entry.cache.files;
+            entry.cache = stats;
+            if (!entry.listener) {
+              const configuredInterval = this.configuredInterval();
+              entry.pollIntervalMs = statsChanged
+                ? configuredInterval
+                : Math.min(Math.max(configuredInterval, 15000), Math.max(configuredInterval, entry.pollIntervalMs * 2));
+              entry.nextPollAt = Date.now() + entry.pollIntervalMs;
+            }
+          }
         } catch (error) {
           if (controller.signal.aborted) return;
           entry.cache = { ...entry.cache, error: commandErrorText(error).replace(/\s+/gu, ' ').slice(0, 500) };
+          const configuredInterval = this.configuredInterval();
+          entry.pollIntervalMs = Math.min(Math.max(configuredInterval, 15000), Math.max(configuredInterval, entry.pollIntervalMs * 2));
+          entry.nextPollAt = Date.now() + entry.pollIntervalMs;
         }
       }
     };
@@ -376,7 +442,6 @@ export class GitMonitor implements vscode.Disposable {
         return;
       }
       if (!this.disposed) {
-        for (const entry of this.entries.values()) if (!entry.listener) entry.dirty = true;
         this.render();
         this.scheduleRefresh();
       }
